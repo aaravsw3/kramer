@@ -1,0 +1,256 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>TikTok fixture</title>
+<!--
+  A stand-in for TikTok's profile page and video viewer, reproducing the parts
+  kramer relies on and the traps it must avoid:
+  - the repost history comes from GET /api/repost/item_list/?cursor=N in pages
+    over fixed slots (4 here); removed reposts leave their slot empty, so
+    whole pages come back empty, as on TikTok
+  - Reposts tab (data-e2e="repost-tab", aria-selected) hidden (display:none)
+    whenever the first page came back empty, or the browser reports
+    navigator.webdriver; every click on it fetches the next page
+  - grid skeleton phase before the links render; with videos in the grid, the
+    next page loads when the grid's bottom scrolls into view (not when it is
+    already in view as the grid renders), with a spinner <svg> right after
+    the grid meanwhile; the viewer's down arrow stops at the last loaded
+    video and an X (data-e2e="browse-close") closes the viewer
+  - the real viewer's repost control: a[data-e2e="video-share-repost"] whose
+    icon is ALWAYS yellow; state lives in [data-e2e="repost-tag"] ("You
+    reposted") and the aria-label; a click POSTs /tiktok/v1/upvote/delete or
+    /publish with item_id, like TikTok; untrusted clicks are ignored
+  - the side panel lags the URL: it shows the previous video for a moment
+  - viewer rows (data-cinema-mode-snap-row) for the current AND next video;
+    the next one carries its own "You reposted" tag
+  - down/up chevrons (same glyph, rotated) that ignore untrusted clicks, plus
+    an unrotated decoy chevron (photo carousel) that must never be clicked
+  - one video whose down button has no recognisable glyph, so only the
+    (trusted) ArrowDown key moves on
+  - one "flaky" video that swallows its first click
+  - one video labelled as reposted by another account: clicking it reposts
+    it, so kramer must undo that at once
+-->
+<style>
+  body { margin: 0; background: #111; color: #eee; font: 14px sans-serif; }
+  [role="tablist"] { display: flex; gap: 24px; padding: 16px; }
+  [role="tab"] { cursor: pointer; margin: 0; }
+  [aria-selected="true"] { font-weight: bold; }
+  .grid { display: grid; grid-template-columns: 160px; gap: 8px; padding: 16px; }
+  .grid a { display: block; width: 160px; height: 400px; background: #333; }
+  .grid img { display: block; width: 160px; height: 400px; }
+  .close { position: absolute; left: 16px; top: 16px; z-index: 2; }
+  #cinema { position: fixed; inset: 0; background: #000; display: flex; }
+  .side { position: fixed; left: 0; top: 0; width: 110px; }
+  .side a { display: block; padding: 10px; }
+  #app { margin-left: 120px; }
+  .rows { position: relative; width: 900px; height: 100vh; overflow: hidden; }
+  .row { position: relative; height: 100vh; }
+  .tag { position: absolute; left: 16px; top: 16px; display: flex; gap: 6px; align-items: center; cursor: default; }
+  .tag svg { width: 20px; height: 20px; }
+  .nav { position: absolute; right: 16px; z-index: 2; width: 48px; height: 48px; padding: 11px; border: 0; border-radius: 50%; background: #333; cursor: pointer; }
+  .up { top: 38%; transform: rotate(-90deg); }
+  .down { top: 52%; transform: rotate(90deg); }
+  .nav[disabled] { opacity: .3; cursor: default; }
+  .panel { flex: 1; padding: 24px; }
+  .share { display: flex; gap: 12px; align-items: center; margin-top: 600px; }
+  .share button { width: 40px; height: 40px; padding: 0; border: 0; border-radius: 50%; overflow: hidden; background: none; cursor: pointer; }
+  .share a { display: inline-block; width: 40px; height: 40px; border-radius: 50%; overflow: hidden; cursor: pointer; }
+</style>
+</head>
+<body>
+<nav class="side">
+  <!-- Live TikTok also carries data-e2e="nav-foryou"/"nav-profile"; left off
+       here so kramer's fallback (the TUX label text) is what gets exercised. -->
+  <a id="side-foryou" href="/foryou"><div class="TUXButton-label">For You</div></a>
+  <a id="side-profile" href="/@tester"><div class="TUXButton-label">Profile</div></a>
+</nav>
+<div id="app"></div>
+<script>
+const CHEVRON = '<svg width="26" data-e2e="" height="26" viewBox="0 0 48 48" fill="#fff" xmlns="http://www.w3.org/2000/svg"><path fill-rule="evenodd" clip-rule="evenodd" d="M34.4142 22.5858L18.1213 6.29289C17.7308 5.90237 17.0976 5.90237 16.7071 6.29289L15.2929 7.70711C14.9024 8.09763 14.9024 8.7308 15.2929 9.12132L30.1716 24L15.2929 38.8787C14.9024 39.2692 14.9024 39.9024 15.2929 40.2929L16.7071 41.7071C17.0976 42.0976 17.7308 42.0976 18.1213 41.7071L34.4142 25.4142C35.1953 24.6332 35.1953 23.3668 34.4142 22.5858Z"></path></svg>';
+const YELLOW = '<svg viewBox="0 0 48 48" width="40" height="40"><path fill="#FFC300" d="M0 0h48v48H0z"></path><path fill="#fff" d="M14 14h20v20H14z"></path></svg>';
+
+let items = [];
+let tab = 'videos';
+let cur = -1;
+// The history loaded so far, and where it continues.
+let cursor = 0;
+let hasMore = true;
+let fetching = false;
+let firstPageEmpty = true;
+let moreObserver = null;
+const app = document.getElementById('app');
+// Reads the reply like TikTok's app does; Chrome only finalises a fetch's
+// resource timing entry once its body has been read.
+const post = (path) => fetch(path, { method: 'POST' }).then((r) => r.text());
+
+const sideClick = (sel, fn) =>
+  document.querySelector(sel).addEventListener('click', (e) => {
+    e.preventDefault();
+    if (e.isTrusted) fn();
+  });
+sideClick('#side-foryou', () => {
+  document.getElementById('cinema')?.remove();
+  cur = -1;
+  history.pushState({}, '', '/foryou');
+  app.innerHTML = '<p>For You feed</p>';
+});
+sideClick('#side-profile', () => {
+  history.pushState({}, '', '/@tester');
+  showProfile();
+});
+
+// Every visit to the profile loads the history afresh from the top.
+async function showProfile() {
+  tab = 'videos';
+  items = [];
+  cursor = 0;
+  hasMore = true;
+  fetching = false;
+  app.innerHTML = '';
+  await fetchPage();
+  // Like TikTok: an empty first page hides the tab, whatever follows it.
+  firstPageEmpty = items.length === 0;
+  renderProfile();
+}
+
+// Fetches the next page of the history, showing TikTok's spinner (an <svg>
+// right after the grid) meanwhile. Like TikTok, the videos are drawn a
+// moment after the reply has arrived (measured live: ~120 ms).
+async function fetchPage() {
+  if (fetching || !hasMore) return;
+  fetching = true;
+  const list = document.querySelector('[data-e2e="user-repost-item-list"]');
+  list?.insertAdjacentHTML('afterend', '<svg id="spinner" width="48" height="48" viewBox="0 0 200 200"><circle cx="70" cy="100" r="30" stroke="#3AF2FF" fill="#3AF2FF"></circle><circle cx="130" cy="100" r="30" fill="#FE2C55"></circle></svg>');
+  await new Promise((r) => setTimeout(r, 250));
+  const page = await (await fetch(`/api/repost/item_list/?cursor=${cursor}`)).json();
+  await new Promise((r) => setTimeout(r, 300));
+  items.push(...page.itemList);
+  cursor = page.cursor;
+  hasMore = page.hasMore;
+  fetching = false;
+  document.getElementById('spinner')?.remove();
+  if (tab === 'reposts' && cur < 0) renderGrid();
+}
+
+function renderProfile() {
+  const hidden = navigator.webdriver || firstPageEmpty ? ' style="display:none"' : '';
+  app.innerHTML =
+    '<div role="tablist">' +
+    `<p role="tab" data-e2e="videos-tab" aria-selected="${tab === 'videos'}">Videos</p>` +
+    `<p role="tab" data-e2e="repost-tab"${hidden} aria-selected="${tab === 'reposts'}">Reposts</p>` +
+    '</div><div id="content"></div>';
+  app.querySelector('[data-e2e="videos-tab"]').onclick = () => { tab = 'videos'; renderProfile(); };
+  app.querySelector('[data-e2e="repost-tab"]').onclick = () => {
+    tab = 'reposts';
+    renderProfile();
+    fetchPage(); // like TikTok: every click on the tab fetches the next page
+  };
+  if (tab === 'reposts') setTimeout(renderGrid, 150); // skeleton phase
+}
+
+function renderGrid() {
+  if (tab !== 'reposts' || cur >= 0) return;
+  const content = document.getElementById('content');
+  content.innerHTML = '<div id="feed"><div data-e2e="user-repost-item-list" class="grid">' +
+    items.map((it, i) =>
+      `<div data-e2e="user-repost-item"><a href="/@author/video/${it.id}" data-i="${i}"><img alt="#seinfeld #kramer ${i}"></a></div>`
+    ).join('') + '</div>' + (items.length ? '<div id="more" style="height:1px"></div>' : '') + '</div>';
+  for (const a of content.querySelectorAll('a')) {
+    a.addEventListener('click', (e) => {
+      e.preventDefault();
+      if (e.isTrusted) openAt(+a.dataset.i);
+    });
+  }
+  moreObserver?.disconnect();
+  const more = document.getElementById('more');
+  if (!more) return; // an empty grid has nothing to scroll: no loader at all
+  // Fires when the bottom comes into view, not for a bottom already in view
+  // as the grid renders (the observer's first report).
+  let primed = false;
+  moreObserver = new IntersectionObserver((entries) => {
+    const hit = entries.some((e) => e.isIntersecting);
+    if (primed && hit) fetchPage();
+    primed = true;
+  });
+  moreObserver.observe(more);
+}
+
+function closeViewer() {
+  document.getElementById('cinema')?.remove();
+  cur = -1;
+  history.pushState({}, '', '/@tester');
+}
+
+function row(it, neighbour) {
+  // The next video's row is mounted too and may carry its own tag: a trap.
+  const tag = neighbour && it.reposted ? `<div data-e2e="repost-tag" class="tag">${YELLOW}<span>You reposted</span></div>` : '';
+  return `<div class="row" data-cinema-mode-snap-row="${it.id}">video ${it.id}${tag}</div>`;
+}
+
+function openAt(i) {
+  cur = i;
+  const it = items[i];
+  history.pushState({}, '', `/@author/video/${it.id}`);
+  let cinema = document.getElementById('cinema');
+  if (!cinema) {
+    cinema = document.createElement('div');
+    cinema.id = 'cinema';
+    cinema.setAttribute('aria-modal', 'true');
+    cinema.innerHTML = '<div class="rows"></div><div class="panel"></div>';
+    document.body.appendChild(cinema);
+  }
+  const next = i + 1 < items.length ? items[i + 1] : undefined;
+  cinema.querySelector('.rows').innerHTML =
+    `<button class="close" data-e2e="browse-close" aria-label="Close">X</button>` +
+    `${row(it, false)}${next ? row(next, true) : ''}` +
+    `<button class="nav up" ${i === 0 ? 'disabled' : ''}>${CHEVRON}</button>` +
+    `<button class="nav down" ${next ? '' : 'disabled'}>${i === 1 ? 'v' : CHEVRON}</button>`;
+  cinema.querySelector('.close').addEventListener('click', (e) => { if (e.isTrusted) closeViewer(); });
+  cinema.querySelector('.down').addEventListener('click', (e) => { if (e.isTrusted && cur + 1 < items.length) openAt(cur + 1); });
+  cinema.querySelector('.up').addEventListener('click', (e) => { if (e.isTrusted && cur > 0) openAt(cur - 1); });
+  // The side panel keeps showing the previous video until this one's data
+  // arrives, a trap for anything that reads it without checking which video
+  // it belongs to.
+  setTimeout(() => renderPanel(i), 80);
+}
+
+function renderPanel(i) {
+  if (cur !== i) return;
+  const it = items[i];
+  const tag = it.reposted
+    ? `<div data-e2e="repost-tag">You reposted</div>`
+    : it.friendTag ? `<div data-e2e="repost-tag">Taonga reposted</div>` : '';
+  const link = `${location.origin}/@author/video/${it.id}`;
+  const panel = document.querySelector('#cinema .panel');
+  // As on TikTok: the repost icon is yellow whatever the state; only the
+  // label and the "You reposted" tag change.
+  panel.innerHTML =
+    `<p>#seinfeld #beer #kramer #house</p>${tag}` +
+    '<div class="share"><span>2217</span>' +
+    `<a id="icon-element-repost" href="#" data-e2e="video-share-repost" aria-label="${it.reposted ? 'Remove repost' : 'Repost'}"><span>${YELLOW}</span></a>` +
+    `<a data-e2e="video-share-whatsapp" href="https://wa.me/?text=${encodeURIComponent(link)}">wa</a>` +
+    `<button class="decoy">${CHEVRON}</button></div>` +
+    `<p data-e2e="browse-video-link">${link}</p>`;
+  panel.querySelector('.decoy').addEventListener('click', () => post('/api/decoy'));
+  panel.querySelector('[data-e2e="video-share-repost"]').addEventListener('click', (e) => {
+    e.preventDefault();
+    if (!e.isTrusted) return;
+    if (it.flaky && !it.flakeUsed) { it.flakeUsed = true; return; } // swallowed click
+    const kind = it.reposted ? 'delete' : 'publish';
+    it.reposted = !it.reposted;
+    it.friendTag = false;
+    renderPanel(i); // optimistic, like TikTok
+    post(`/tiktok/v1/upvote/${kind}?aid=1988&item_id=${it.id}`);
+  });
+}
+
+document.addEventListener('keydown', (e) => {
+  if (e.isTrusted && e.key === 'ArrowDown' && cur >= 0 && cur + 1 < items.length) openAt(cur + 1);
+});
+
+showProfile();
+</script>
+</body>
+</html>
